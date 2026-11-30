@@ -19759,7 +19759,58 @@ function date4(params) {
 }
 
 // ../shared/src/index.ts
-var group = (labels, os2, arch) => labels.map((label) => ({ label, os: os2, arch, maxMinutes: 360 }));
+var SEMAPHORE_RUNNERS = {
+  "ubuntu-latest": {
+    machineType: "f1-standard-2",
+    osImage: "ubuntu2404",
+    pipelineFile: ".semaphore/ubuntu-24.04.yml"
+  },
+  "ubuntu-24.04": {
+    machineType: "f1-standard-2",
+    osImage: "ubuntu2404",
+    pipelineFile: ".semaphore/ubuntu-24.04.yml"
+  },
+  "ubuntu-22.04": {
+    machineType: "f1-standard-2",
+    osImage: "ubuntu2204",
+    pipelineFile: ".semaphore/ubuntu-22.04.yml"
+  },
+  "ubuntu-24.04-arm": {
+    machineType: "r1-standard-2",
+    osImage: "ubuntu2404",
+    pipelineFile: ".semaphore/ubuntu-24.04-arm.yml"
+  },
+  "macos-15": {
+    machineType: "a2-standard-4",
+    osImage: "macos-xcode16",
+    pipelineFile: ".semaphore/macos-15.yml"
+  },
+  "macos-26": {
+    machineType: "a2-standard-4",
+    osImage: "macos-xcode26",
+    pipelineFile: ".semaphore/macos-26.yml"
+  },
+  "macos-latest": {
+    machineType: "a2-standard-4",
+    osImage: "macos-xcode26",
+    pipelineFile: ".semaphore/macos-26.yml"
+  },
+  "xcode-27": {
+    machineType: "a2-standard-4",
+    osImage: "macos-xcode27",
+    pipelineFile: ".semaphore/xcode-27.yml"
+  }
+};
+var group = (labels, os2, arch) => labels.map((label) => ({
+  label,
+  os: os2,
+  arch,
+  maxMinutes: 360,
+  providers: {
+    github: { runsOn: label },
+    ...SEMAPHORE_RUNNERS[label] ? { semaphore: SEMAPHORE_RUNNERS[label] } : {}
+  }
+}));
 var RUNNERS = [
   ...group(
     ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-26.04"],
@@ -19788,7 +19839,8 @@ var RUNNERS = [
     os: "linux",
     arch: "x64",
     maxMinutes: 15,
-    note: "\u5355 CPU\u3001\u975E\u7279\u6743\u5BB9\u5668\uFF1B\u9700\u663E\u5F0F\u6307\u5B9A\u4E0D\u8D85\u8FC7 15 \u5206\u949F\u7684\u8D85\u65F6\u3002"
+    note: "\u5355 CPU\u3001\u975E\u7279\u6743\u5BB9\u5668\uFF1B\u9700\u663E\u5F0F\u6307\u5B9A\u4E0D\u8D85\u8FC7 15 \u5206\u949F\u7684\u8D85\u65F6\u3002",
+    providers: { github: { runsOn: "ubuntu-slim" } }
   }
 ];
 var MAX_UPLOAD_BYTES = 5 * 1024 ** 3;
@@ -23052,7 +23104,7 @@ var shellQuote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
 function taskEnvironment(base, custom2, pat, helper, ghConfig) {
   const env = { ...base, ...custom2 };
   for (const key of Object.keys(env)) {
-    if (/^GIT_CONFIG|^GIT_TRACE|^GIT_CURL|^GH_TOKEN$|^GITHUB_TOKEN$|^ACTIONS_|^RUNNER_|^GITHUB_(?:ENV|OUTPUT|PATH|STEP_SUMMARY|STATE|EVENT_PATH|WORKSPACE)$|^NODE_OPTIONS$/i.test(
+    if (/^GIT_CONFIG|^GIT_TRACE|^GIT_CURL|^GH_TOKEN$|^GITHUB_TOKEN$|^ACTIONS_|^RUNNER_|^GITHUB_(?:ENV|OUTPUT|PATH|STEP_SUMMARY|STATE|EVENT_PATH|WORKSPACE)$|^SEMAPHORE_|^NIMBUS_|^NODE_OPTIONS$/i.test(
       key
     ))
       delete env[key];
@@ -23084,7 +23136,7 @@ function taskEnvironment(base, custom2, pat, helper, ghConfig) {
   }
   return env;
 }
-async function runScript(spec, pat, cwd, control, logPath) {
+async function runScript(spec, pat, cwd, control, logPath, timeoutMs) {
   const interpreter = spec.interpreter ?? (process.platform === "win32" ? "pwsh" : "bash");
   const powershell = /^(pwsh|powershell)(\.exe)?$/i.test(interpreter);
   const script = (0, import_node_path11.join)(control, powershell ? "task.ps1" : "task.sh");
@@ -23097,17 +23149,47 @@ async function runScript(spec, pat, cwd, control, logPath) {
   const log = await (0, import_promises4.open)(logPath, "a");
   try {
     return await new Promise((resolve4, reject) => {
+      const useGroup = process.platform !== "win32" && Boolean(timeoutMs && timeoutMs > 0);
       const child = (0, import_node_child_process.spawn)(interpreter, args, {
         cwd,
         env: taskEnvironment(process.env, spec.env, pat, helper, ghConfig),
         stdio: ["ignore", log.fd, log.fd],
-        windowsHide: true
+        windowsHide: true,
+        detached: useGroup
       });
-      child.once(
-        "error",
-        () => reject(new Error("Interpreter unavailable or failed to start"))
-      );
-      child.once("exit", (code) => resolve4(code ?? 1));
+      let timedOut = false;
+      let killTimer;
+      const signalTree = (signal) => {
+        if (useGroup && child.pid) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {
+          }
+        }
+        child.kill(signal);
+      };
+      const timer = timeoutMs && timeoutMs > 0 ? setTimeout(() => {
+        timedOut = true;
+        signalTree("SIGTERM");
+        killTimer = setTimeout(() => signalTree("SIGKILL"), 5e3);
+      }, timeoutMs) : void 0;
+      const clearTimers = () => {
+        if (timer) clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+      };
+      child.once("error", () => {
+        clearTimers();
+        reject(new Error("Interpreter unavailable or failed to start"));
+      });
+      child.once("exit", (code) => {
+        clearTimers();
+        if (timedOut) {
+          reject(new Error("Task execution timed out"));
+          return;
+        }
+        resolve4(code ?? 1);
+      });
     });
   } finally {
     await log.close();
@@ -23637,28 +23719,62 @@ async function checksum(file2) {
   for await (const chunk of (0, import_node_fs10.createReadStream)(file2)) hash2.update(chunk);
   return hash2.digest("base64");
 }
+var TASK_TOKEN_PATTERN = /^(?:t-[a-z0-9][a-z0-9-]{2,31}\.)?[0-9a-f]{64}$/;
+async function resolveDispatch() {
+  if (process.env.GITHUB_EVENT_PATH) {
+    const workspace = process.env.GITHUB_WORKSPACE;
+    if (!workspace) throw new Error("Workflow workspace missing");
+    const event = JSON.parse(
+      await (0, import_promises9.readFile)(process.env.GITHUB_EVENT_PATH, "utf8")
+    );
+    const { task_id: id, task_token: token, api_url: api } = event.inputs;
+    if (!/^[0-9a-f-]{36}$/.test(id) || !TASK_TOKEN_PATTERN.test(token))
+      throw new Error("Invalid dispatch");
+    process.stdout.write(`::add-mask::${token}
+`);
+    return {
+      provider: "github",
+      id,
+      api,
+      workspace,
+      claimAuth: token,
+      initialToken: token,
+      claimBody: { runId: Number(process.env.GITHUB_RUN_ID) }
+    };
+  }
+  if (process.env.SEMAPHORE === "true") {
+    const id = process.env.NIMBUS_TASK_ID ?? "";
+    const api = process.env.NIMBUS_API_URL ?? "";
+    const oidc = process.env.SEMAPHORE_OIDC_TOKEN ?? "";
+    const runId = process.env.SEMAPHORE_WORKFLOW_ID ?? "";
+    const pipelineId = process.env.SEMAPHORE_PIPELINE_ID || void 0;
+    if (!/^[0-9a-f-]{36}$/.test(id) || !oidc || !runId)
+      throw new Error("Invalid Semaphore dispatch");
+    return {
+      provider: "semaphore",
+      id,
+      api,
+      workspace: process.cwd(),
+      claimAuth: oidc,
+      claimBody: pipelineId ? { runId, pipelineId } : { runId }
+    };
+  }
+  throw new Error("Workflow event missing");
+}
 async function main() {
-  if (!process.env.GITHUB_EVENT_PATH) throw new Error("Workflow event missing");
-  const workspace = process.env.GITHUB_WORKSPACE;
-  if (!workspace) throw new Error("Workflow workspace missing");
-  const event = JSON.parse(
-    await (0, import_promises9.readFile)(process.env.GITHUB_EVENT_PATH, "utf8")
-  );
-  const { task_id: id, task_token: token, api_url: api } = event.inputs;
-  if (!/^[0-9a-f-]{36}$/.test(id) || !/^[0-9a-f]{64}$/.test(token))
-    throw new Error("Invalid dispatch");
-  const base = new URL(api);
+  const dispatch = await resolveDispatch();
+  const { id, workspace } = dispatch;
+  const base = new URL(dispatch.api);
   if (base.protocol !== "https:" || base.username || base.password || base.pathname !== "/")
     throw new Error("Invalid API origin");
-  process.stdout.write(`::add-mask::${token}
-`);
-  const call = async (path, method = "GET", body) => {
+  let token = dispatch.initialToken ?? "";
+  const call = async (path, method = "GET", body, authOverride) => {
     const response = await fetch(
       `${base.origin}/internal/tasks/${id}/${path}`,
       {
         method,
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${authOverride ?? token}`,
           "Content-Type": "application/json"
         },
         body: body === void 0 ? void 0 : JSON.stringify(body),
@@ -23673,8 +23789,17 @@ async function main() {
       );
     return response.json();
   };
-  const runId = Number(process.env.GITHUB_RUN_ID);
-  const payload = await call("claim", "POST", { runId });
+  const payload = await call(
+    "claim",
+    "POST",
+    dispatch.claimBody,
+    dispatch.claimAuth
+  );
+  if (!token) {
+    if (!payload.taskToken || !TASK_TOKEN_PATTERN.test(payload.taskToken))
+      throw new Error("Missing task token from claim");
+    token = payload.taskToken;
+  }
   const root = (0, import_node_path14.join)(workspace, ".nimbus-task");
   await (0, import_promises9.mkdir)(root, { mode: 448 });
   const control = (0, import_node_path14.join)(root, "control");
@@ -23725,7 +23850,8 @@ async function main() {
         payload.pat,
         work,
         control,
-        log
+        log,
+        dispatch.provider === "semaphore" ? payload.timeoutMinutes * 6e4 : void 0
       );
       if (result.exitCode !== 0)
         result.error = `Script exited with code ${result.exitCode}`;
