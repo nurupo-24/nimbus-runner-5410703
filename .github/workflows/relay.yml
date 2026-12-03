@@ -7,9 +7,9 @@ on:
       runner: { required: true, type: string }
       timeout_minutes: { required: true, type: string }
       api_url: { required: true, type: string }
-      task_token: { required: true, type: string }
 permissions:
   contents: read
+  id-token: write
 jobs:
   execute:
     runs-on: ${{ inputs.runner }}
